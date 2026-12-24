@@ -64,6 +64,7 @@ The shell checks for each of these and skips it when missing:
 | cursor | `code` alias |
 | [Claude Code](https://claude.com/claude-code) | Ctrl-Z command suggestion (`zsh/copilot.zsh`), `git aicm` commit messages, `claude` wrapper (`zsh/claude.zsh`) |
 | gh | `gpo` (push and open the PR) |
+| python3 | `tmux-snap` (save a tmux session under a label, restore it after a reboot) |
 
 Delta as git's pager (not in the example gitconfig):
 
