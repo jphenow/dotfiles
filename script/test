@@ -75,7 +75,7 @@ snapshot() {
 	find "$1" -mindepth 1 \( -type l -exec sh -c 'echo "L $1 -> $(readlink "$1")"' _ {} \; \) -o -print | sort
 }
 
-# test_syntax: zsh -n / bash -n / ruby -c on the config files.
+# test_syntax: zsh -n / bash -n / ruby -c / python parse on the config files.
 test_syntax() {
 	echo "syntax"
 	local f out=""
@@ -102,6 +102,13 @@ test_syntax() {
 		check_output "ruby -c" "$out"
 	else
 		skip "ruby -c (no ruby)"
+	fi
+
+	if has python3; then
+		check_output "python parses" \
+			"$(python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$DOTFILES/bin/tmux-snap" 2>&1)"
+	else
+		skip "python (no python3)"
 	fi
 
 	if has nvim; then

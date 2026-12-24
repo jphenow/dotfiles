@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""tmux-snap - save a tmux session under a label and rebuild it after a restart.
+
+  tmux-snap save [label] [-s session]   save a session (default: the current one)
+  tmux-snap restore label...            rebuild each as a tmux session named after its label
+  tmux-snap show label                  print what restore would open
+  tmux-snap list                        list saved labels
+
+Windows, splits, directories, zoom and focus come back, and in each pane:
+  claude       resumes the exact session it had, with its original flags
+  nvim         reopens its buffers, splits and cursor (unsaved changes are NOT saved)
+  AUTO_RUN     other commands listed there are run again with the same arguments
+  the rest     are typed at the prompt but not run: press Enter to start them
+
+Restore never touches a session that already exists. Saving over a label keeps
+the previous copy as <label>.json.bak. Snapshots hold full command lines, so
+they are only readable by you: ~/.local/state/tmux-snap/
+"""
+import argparse
+import ctypes
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "tmux-snap")
+CLAUDE = os.path.expanduser("~/.claude")
+
+# Commands safe to start again without asking. Anything else is only typed.
+AUTO_RUN = {"nvim", "vim", "vi", "sp", "sp-bin", "less", "man", "top", "htop", "btop", "tig", "lazygit"}
+
+# claude flags followed by one value, and by any number of values.
+CLAUDE_VALUE = {
+    "--model", "--fallback-model", "--permission-mode", "--settings", "--setting-sources", "--agent",
+    "--agents", "--effort", "--system-prompt", "--append-system-prompt", "--name", "-n",
+}
+CLAUDE_VALUES = {
+    "--add-dir", "--mcp-config", "--plugin-dir", "--allowedTools", "--allowed-tools",
+    "--disallowedTools", "--disallowed-tools", "--tools", "--betas",
+}
+# Flags that pick a conversation; restore passes its own --resume instead.
+CLAUDE_DROP = {"--continue", "-c", "--resume", "-r", "--session-id", "--fork-session"}
+
+
+def tmux(*args):
+    """Run a tmux command and return its output; raises CalledProcessError on failure."""
+    result = subprocess.run(["tmux", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    return result.stdout.rstrip("\n")
+
+
+def warn(message):
+    """Print a warning to stderr."""
+    print("warning: " + message, file=sys.stderr)
+
+
+def snapshot_path(label):
+    """Return the snapshot file for label; exits if tmux or the filesystem couldn't use it as a name."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", label):
+        sys.exit("label %r: use only letters, digits, - and _" % label)
+    return os.path.join(STATE, label + ".json")
+
+
+def load(label):
+    """Return the saved snapshot for label, or exit if there is none."""
+    try:
+        with open(snapshot_path(label)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        sys.exit("no snapshot named %r (see: tmux-snap list)" % label)
+
+
+# --- save -------------------------------------------------------------------
+
+
+def process_argv(pid):
+    """Return pid's exact argument list, or [] if it is gone or unreadable."""
+    if os.path.isdir("/proc/self"):
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                return [os.fsdecode(a) for a in f.read().split(b"\0")[:-1]]
+        except OSError:
+            return []
+    # macOS: sysctl KERN_PROCARGS2 = argc, executable path, NUL padding, argv, environment.
+    libc = ctypes.CDLL(None)
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    size = ctypes.c_size_t(1024 * 1024)
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return []
+    raw = buf.raw[:size.value]
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    rest = raw[4:].split(b"\0", 1)[1].lstrip(b"\0")
+    return [os.fsdecode(a) for a in rest.split(b"\0")[:argc]]
+
+
+def foreground_pids():
+    """Return {tty: pid} with the process leading each terminal's foreground job."""
+    out = subprocess.run(["ps", "-axo", "pid=,tpgid=,tty="], stdout=subprocess.PIPE, text=True, check=True).stdout
+    rows = (line.split() for line in out.splitlines())
+    return {tty: int(pid) for pid, tpgid, tty in rows if pid == tpgid}
+
+
+def shell_cwds(pids):
+    """Return {pid: working directory} for the pane shells."""
+    out = subprocess.run(["lsof", "-a", "-d", "cwd", "-p", ",".join(map(str, pids)), "-Fpn"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+    cwds, pid = {}, None
+    for line in out.splitlines():
+        if line[0] == "p":
+            pid = int(line[1:])
+        elif line[0] == "n":
+            cwds[pid] = line[1:]
+    return cwds
+
+
+def claude_flags(args):
+    """Return claude's args without conversation-picking flags or prompts, which must not be sent twice."""
+    kept, i = [], 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if not arg.startswith("-"):
+            continue
+        values = []
+        limit = len(args) if arg in CLAUDE_VALUES else 1 if arg in CLAUDE_VALUE else 0
+        while i < len(args) and len(values) < limit and not args[i].startswith("-"):
+            values.append(args[i])
+            i += 1
+        if arg.split("=")[0] not in CLAUDE_DROP:
+            kept += [arg, *values]
+    return kept
+
+
+def claude_pane(pid, argv, cwd):
+    """Return the pane fields that resume the claude process pid, or None if it isn't a claude session."""
+    try:
+        with open("%s/sessions/%d.json" % (CLAUDE, pid)) as f:
+            session = json.load(f)
+    except (OSError, ValueError):
+        return None
+    # `command` skips any shell wrapper: argv already has the flags it added.
+    command = ["command", "claude", *claude_flags(argv[1:])]
+    transcripts = glob.glob("%s/projects/*/%s.jsonl" % (CLAUDE, session["sessionId"]))
+    if not transcripts:
+        return {"cwd": cwd, "command": shlex.join(command), "run": True, "note": "claude, nothing to resume yet"}
+    # --resume only finds a session from the directory its transcript is filed under.
+    project = os.path.basename(os.path.dirname(transcripts[0]))
+    dirs = [d for d in (session["cwd"], cwd) if re.sub(r"[^A-Za-z0-9]", "-", d) == project]
+    command += ["--resume", session["sessionId"]]
+    return {"cwd": dirs[0] if dirs else session["cwd"], "command": shlex.join(command), "run": True,
+            "note": "claude: " + session.get("name", "")}
+
+
+def nvim_session(pid, path):
+    """Ask the nvim whose UI is pid to write a session file to path; returns whether it did."""
+    out = subprocess.run(["pgrep", "-P", str(pid)], stdout=subprocess.PIPE, text=True).stdout
+    base = os.environ.get("TMPDIR", "/tmp").rstrip("/")
+    for child in [*out.split(), str(pid)]:
+        sockets = glob.glob("%s/nvim.*/*/nvim.%s.0" % (base, child))
+        sockets += glob.glob("%s/nvim.%s.0" % (os.environ.get("XDG_RUNTIME_DIR", "/nonexistent"), child))
+        for socket in sockets:
+            # Put v:this_session back so a session the user is tracking isn't redirected here.
+            expr = ("[execute(['let g:tmux_snap = v:this_session', 'mksession! ' . fnameescape('%s'),"
+                    " 'let v:this_session = g:tmux_snap', 'unlet g:tmux_snap']),"
+                    " len(filter(getbufinfo(), 'v:val.changed && v:val.listed'))][1]" % path.replace("'", "''"))
+            try:
+                result = subprocess.run(["nvim", "--server", socket, "--remote-expr", expr],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if result.returncode == 0 and os.path.exists(path):
+                if result.stdout.strip() != "0":
+                    warn("nvim (pid %d) has %s unsaved buffer(s): write them before restarting"
+                         % (pid, result.stdout.strip()))
+                return True
+    return False
+
+
+def describe_pane(shell_pid, pid, cwd, session_file):
+    """Return the saved fields for a pane: cwd, command ("" for a bare shell), run, note."""
+    argv = process_argv(pid) if pid and pid not in (shell_pid, os.getpgrp()) else []
+    if not argv:
+        return {"cwd": cwd, "command": "", "run": False, "note": "shell"}
+    claude = claude_pane(pid, argv, cwd)
+    if claude:
+        return claude
+    name = os.path.basename(argv[0])
+    if name == "nvim" and nvim_session(pid, session_file):
+        return {"cwd": cwd, "command": shlex.join(["nvim", "-S", session_file]), "run": True,
+                "note": "was: " + shlex.join(argv)}
+    return {"cwd": cwd, "command": shlex.join(argv), "run": name in AUTO_RUN, "note": ""}
+
+
+def save(label, session):
+    """Save session (default: the current one) under label (default: the session's name)."""
+    if not session:
+        if not os.environ.get("TMUX_PANE"):
+            sys.exit("not inside tmux: pass -s <session>")
+        session = tmux("display-message", "-p", "-t", os.environ["TMUX_PANE"], "#{session_name}")
+    label = label or session
+    path = snapshot_path(label)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    os.umask(0o077)
+
+    fields = ["window_index", "window_name", "automatic-rename", "window_layout", "window_active",
+              "window_zoomed_flag", "pane_active", "pane_pid", "pane_tty", "pane_current_path"]
+    rows = [dict(zip(fields, line.split("\t", len(fields) - 1))) for line in
+            tmux("list-panes", "-s", "-t", "=" + session, "-F", "\t".join("#{%s}" % f for f in fields)).splitlines()]
+    foreground = foreground_pids()
+    cwds = shell_cwds([int(r["pane_pid"]) for r in rows])
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+
+    windows = {}
+    for n, r in enumerate(rows):
+        window = windows.setdefault(r["window_index"], {
+            "index": int(r["window_index"]), "name": r["window_name"], "auto_name": r["automatic-rename"] == "1",
+            "layout": r["window_layout"], "active": r["window_active"] == "1",
+            "zoomed": r["window_zoomed_flag"] == "1", "panes": []})
+        shell_pid = int(r["pane_pid"])
+        pane = describe_pane(shell_pid, foreground.get(r["pane_tty"].replace("/dev/", "", 1)),
+                             cwds.get(shell_pid) or r["pane_current_path"],
+                             os.path.join(STATE, "%s-%s-%d.vim" % (label, stamp, n)))
+        pane["active"] = r["pane_active"] == "1"
+        window["panes"].append(pane)
+
+    with open(path + ".tmp", "w") as f:
+        json.dump({"session": session, "saved_at": time.strftime("%Y-%m-%d %H:%M"),
+                   "windows": list(windows.values())}, f, indent=2)
+    if os.path.exists(path):
+        os.replace(path, path + ".bak")
+    os.replace(path + ".tmp", path)
+    show(label)
+
+
+# --- restore ----------------------------------------------------------------
+
+
+def wait_for_prompt(pane):
+    """Wait up to 10s for the pane's shell to draw its prompt, so typed input isn't lost."""
+    for _ in range(100):
+        if tmux("display-message", "-p", "-t", pane, "#{cursor_x},#{cursor_y}") != "0,0":
+            return
+        time.sleep(0.1)
+
+
+def restore_window(label, window, first):
+    """Create one window with its splits and layout; returns [(pane id, saved pane)]."""
+    name = [] if window["auto_name"] else ["-n", window["name"]]
+    created, target = [], None
+    for saved in window["panes"]:
+        cwd = saved["cwd"]
+        if not os.path.isdir(cwd):
+            warn("%s is gone; using ~ and not running: %s" % (cwd, saved["command"] or "(shell)"))
+            cwd, saved = os.path.expanduser("~"), dict(saved, run=False)
+        new = ["-d", "-P", "-F", "#{pane_id}", "-c", cwd]
+        if created:
+            # Splitting the newest pane keeps the order; tiling leaves room for the next one.
+            pane = tmux("split-window", *new, "-t", created[-1][0])
+            tmux("select-layout", "-t", pane, "tiled")
+        elif first:
+            pane = tmux("new-session", *new, *name, "-s", label, "-x", "250", "-y", "80")
+            if tmux("display-message", "-p", "-t", pane, "#{window_index}") != str(window["index"]):
+                tmux("move-window", "-s", pane, "-t", "=%s:%d" % (label, window["index"]))
+        else:
+            pane = tmux("new-window", *new, *name, "-t", "=%s:%d" % (label, window["index"]))
+        created.append((pane, saved))
+        if saved["active"]:
+            target = pane
+    try:
+        tmux("select-layout", "-t", created[0][0], window["layout"])
+    except subprocess.CalledProcessError as e:
+        warn("window %d: layout not restored: %s" % (window["index"], e.stderr.strip()))
+    if target:
+        tmux("select-pane", "-t", target)
+        if window["zoomed"]:
+            tmux("resize-pane", "-Z", "-t", target)
+    return created
+
+
+def restore(label):
+    """Rebuild label's snapshot as a new tmux session; returns False if that session already exists."""
+    windows = load(label)["windows"]
+    if subprocess.run(["tmux", "has-session", "-t", "=" + label], stderr=subprocess.DEVNULL).returncode == 0:
+        warn("tmux session %r already exists; not restoring it" % label)
+        return False
+    panes = []
+    for i, window in enumerate(windows):
+        panes += restore_window(label, window, first=i == 0)
+    for window in windows:
+        if window["active"]:
+            tmux("select-window", "-t", "=%s:%d" % (label, window["index"]))
+    for pane, saved in panes:
+        if saved["command"]:
+            wait_for_prompt(pane)
+            tmux("send-keys", "-t", pane, "-l", "--", saved["command"])
+            if saved["run"]:
+                tmux("send-keys", "-t", pane, "Enter")
+    print("restored %s: %d windows, %d panes" % (label, len(windows), len(panes)))
+    return True
+
+
+# --- list and show ----------------------------------------------------------
+
+
+def show(label):
+    """Print each pane in label's snapshot and what restore does with it."""
+    snap = load(label)
+    print("%s (session %s, saved %s)" % (label, snap["session"], snap["saved_at"]))
+    for window in snap["windows"]:
+        print("  %d: %s" % (window["index"], window["name"]))
+        for pane in window["panes"]:
+            action = "run " if pane["run"] else "type" if pane["command"] else "    "
+            note = "  # " + pane["note"] if pane["note"] else ""
+            print("     %s  %s  %s%s" % (action, pane["cwd"].replace(os.path.expanduser("~"), "~", 1),
+                                         pane["command"], note))
+
+
+def list_snapshots():
+    """Print every saved label with its size and age."""
+    for path in sorted(glob.glob(os.path.join(STATE, "*.json"))):
+        label = os.path.basename(path)[:-len(".json")]
+        snap = load(label)
+        print("%-20s %s  %d windows, %d panes" % (label, snap["saved_at"], len(snap["windows"]),
+                                                  sum(len(w["panes"]) for w in snap["windows"])))
+
+
+def main():
+    """Parse the command line and run one subcommand."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    p = commands.add_parser("save")
+    p.add_argument("label", nargs="?")
+    p.add_argument("-s", "--session")
+    p = commands.add_parser("restore")
+    p.add_argument("labels", nargs="+", metavar="label")
+    p = commands.add_parser("show")
+    p.add_argument("label")
+    commands.add_parser("list")
+    args = parser.parse_args()
+
+    try:
+        if args.command == "save":
+            save(args.label, args.session)
+        elif args.command == "show":
+            show(args.label)
+        elif args.command == "list":
+            list_snapshots()
+        else:
+            restored = [label for label in args.labels if restore(label)]
+            if len(restored) < len(args.labels):
+                sys.exit(1)
+            if sys.stdout.isatty() and not os.environ.get("TMUX"):
+                os.execvp("tmux", ["tmux", "attach-session", "-t", "=" + restored[0]])
+    except subprocess.CalledProcessError as e:
+        sys.exit("%s: %s" % (shlex.join(e.cmd), (e.stderr or "").strip()))
+
+
+if __name__ == "__main__":
+    main()
