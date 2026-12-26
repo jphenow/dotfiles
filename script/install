@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
 # Usage: script/install [--dry-run] [--extras] [--skip-packages] [--skip-chsh]
+#                       [--skip-link PATH]...
 #
 # Brings this machine in line with the dotfiles. Safe to run any time: every
 # step checks first and only acts when something is missing or wrong, so a
@@ -10,6 +11,7 @@
 #   --extras         also install Brewfile.extras (apps, dev libraries; macOS)
 #   --skip-packages  skip Homebrew/apt
 #   --skip-chsh      leave the login shell alone (implied when stdin isn't a terminal)
+#   --skip-link PATH leave ~/PATH alone, e.g. .bashrc or .claude/settings.json; repeatable
 #
 # Files in the way are moved to ~/.dotfiles-backup/<timestamp>/, never deleted.
 # New machine? Use script/bootstrap, which clones the repo and then runs this.
@@ -29,6 +31,7 @@ DRY_RUN=no
 EXTRAS=no
 PACKAGES=yes
 CHSH=yes
+SKIP_LINKS=" "
 CHANGES=0
 NOTES=""
 
@@ -72,9 +75,12 @@ backup() {
 }
 
 # link_file SOURCE TARGET: makes TARGET a symlink to SOURCE, backing up
-# whatever was there. No-op when the link is already right.
+# whatever was there. No-op when the link is already right or --skip-link names it.
 link_file() {
 	local src=$1 target=$2
+	case $SKIP_LINKS in
+		*" ${target#"$HOME"/} "*) return 0 ;;
+	esac
 	if [ -L "$target" ] && [ "$(readlink "$target")" = "$src" ]; then
 		return 0
 	fi
@@ -299,6 +305,18 @@ setup_links() {
 	done
 }
 
+# keep_other_skills OLD: copies skills found only in OLD, the ~/.claude/skills
+# directory that the link replaced, into the repo's skills/, so ones installed by
+# other tools keep working. They show up as untracked unless .gitignore has them.
+keep_other_skills() {
+	local skill dest
+	for skill in "$1"/*/; do
+		dest="$DOTFILES/claude/claude.symlink/skills/$(basename "$skill")"
+		[ -d "$skill" ] && [ ! -e "$dest" ] || continue
+		act "keep skill $(basename "$skill")" cp -R "${skill%/}" "$dest"
+	done
+}
+
 # prune_links: removes broken symlinks in ~, ~/.ssh, ~/.claude and ~/.config
 # that point into this repo (left behind when a file is removed from the dotfiles).
 prune_links() {
@@ -362,6 +380,7 @@ setup_nvim_plugins() {
 # converge_files: every step that only touches files under ~ (no network).
 converge_files() {
 	setup_links
+	keep_other_skills "$BACKUP_DIR/.claude/skills"
 	prune_links
 	setup_config
 }
@@ -375,7 +394,12 @@ main() {
 			--extras) EXTRAS=yes ;;
 			--skip-packages) PACKAGES=no ;;
 			--skip-chsh|--unattended) CHSH=no ;;
-			-h|--help) sed -n '3,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; return 0 ;;
+			--skip-link)
+				[ $# -ge 2 ] || { echo "--skip-link needs a path" >&2; return 1; }
+				SKIP_LINKS="$SKIP_LINKS$2 "
+				shift
+				;;
+			-h|--help) sed -n '3,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; return 0 ;;
 			*) echo "unknown option: $1 (see --help)" >&2; return 1 ;;
 		esac
 		shift

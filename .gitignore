@@ -18,6 +18,8 @@ zsh/plugins
 
 # Claude Code writes these into ~/.claude/skills (linked to claude/claude.symlink/skills)
 claude/claude.symlink/skills/synced/
+claude/claude.symlink/skills/rex/
+claude/claude.symlink/skills/sprite/
 claude/claude.symlink/skills/writing-tropes/tropes.md
 claude/claude.symlink/skills/writing-tropes/.no-refresh
 

@@ -198,6 +198,22 @@ test_install() {
 	backups=$(cat "$home"/.dotfiles-backup/*/.zshrc 2>/dev/null | sort | tr '\n' ' ')
 	check "both replaced .zshrc versions backed up" [ "$backups" = "original second " ]
 
+	# Skills other tools installed survive skills/ becoming a link. Uses a copy of
+	# the repo, since they are copied into it.
+	home="$TMP/skills"
+	mkdir -p "$home/.claude/skills/other-tool" "$home/.claude/skills/ship-issue"
+	git clone -q "$DOTFILES" "$home/.dotfiles"
+	cp "$DOTFILES/script/install" "$home/.dotfiles/script/install"
+	echo theirs > "$home/.claude/skills/other-tool/SKILL.md"
+	echo stale > "$home/.claude/skills/ship-issue/SKILL.md"
+	echo original > "$home/.bashrc"
+	HOME="$home" bash -c 'source "$0/script/install" && SKIP_LINKS=" .bashrc .claude/settings.json " && converge_files' "$home/.dotfiles" >/dev/null 2>&1
+	check "skill from another tool kept" grep -qx theirs "$home/.claude/skills/other-tool/SKILL.md"
+	check "repo's skill wins over an old copy" grep -q '^name: ship-issue' "$home/.claude/skills/ship-issue/SKILL.md"
+	check "--skip-link leaves an existing file" grep -qx original "$home/.bashrc"
+	check "--skip-link in a subdirectory" [ ! -e "$home/.claude/settings.json" ]
+	check "other links still made" [ -L "$home/.zshrc" ]
+
 	home="$TMP/dry-run"
 	mkdir -p "$home"
 	ln -s "$DOTFILES" "$home/.dotfiles"
