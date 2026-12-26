@@ -41,6 +41,25 @@ Each step checks first and only acts when something is missing:
 
 It doesn't `git pull` this repo; do that yourself before re-running.
 
+`--skip-link PATH` (repeatable) leaves `~/PATH` alone. Skills already in
+`~/.claude/skills` that this repo doesn't have, such as ones other tools installed, are
+copied into `skills/` here when it becomes a link.
+
+### On sprites
+
+[sp](https://github.com/jphenow/sp) can clone this repo to each sprite, install it once
+and pull it on every connect. In `~/.config/sprite/setup.conf` on the machine running `sp`:
+
+```ini
+[dotfiles]
+repo = jphenow/dotfiles
+install = script/install --skip-link .bashrc --skip-link .bash_profile --skip-link .claude/settings.json
+```
+
+The skipped files are ones the sprite needs its own copy of: its bash setup is fuller than
+the one here, and `sp` writes sprite-only settings into `settings.json`. After a pull that
+adds a new link or package, run `~/.dotfiles/script/install` with the same flags there.
+
 On Ubuntu/Debian, apt covers most of the core tools and `build-essential` (treesitter
 compiles its parsers with `cc`) (packages a release lacks, like `eza`
 on 22.04, are skipped with a warning). Neovim (apt's is too old for LazyVim), starship,

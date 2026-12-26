@@ -37,6 +37,8 @@ Personal dotfiles, cloned to `~/.dotfiles`. **The GitHub repo is public.** See R
   its `skills/`, so a skill made there shows up as untracked here. Work-specific skills
   never go here: they live in `<workspace>/.claude/skills` or `~/.claude/local/.claude/skills`,
   which the `claude` function in `zsh/claude.zsh` passes as `--add-dir=`.
+- `sp` installs this repo on sprites (README, "On sprites") and writes its own lines to
+  `~/.zshrc.local` and `~/.ssh/config.local`, so keep both hooks.
 - `bash/` is older bash config and `vim/init.vim` is unused.
 
 ## Rules

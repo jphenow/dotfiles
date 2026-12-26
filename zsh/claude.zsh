@@ -6,7 +6,8 @@
 # current repo (below ~) that has .claude/skills, and for ~/.claude/local, a
 # private, untracked home for skills that must not go in the public dotfiles.
 # The =value form keeps --add-dir from swallowing a prompt or subcommand.
-command -v claude >/dev/null 2>&1 && claude() {
+# `function` because sprites alias claude: `claude() {` is an error on a reload.
+command -v claude >/dev/null 2>&1 && function claude {
 	local -a dirs
 	local dir
 	dir=$(git rev-parse --show-toplevel 2>/dev/null) || dir=$PWD
